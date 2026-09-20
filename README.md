@@ -1,6 +1,6 @@
 # ImprintX Python Examples
 
-本仓库提供 ImprintX Sensor 和 Touch Glove 的 Python 示例。以下命令均从项目根目录运行。
+本仓库提供 ImprintX Sensor 和 Imprint Glove 的 Python 示例。以下命令均从项目根目录运行。
 
 ## 安装
 
@@ -11,7 +11,7 @@ python -m pip install -r requirements.txt
 
 Touch Glove 录像还需要系统已安装支持 `libx265` 的 FFmpeg。
 
-## ImprintX Sensor
+## Imprint X Sensor
 
 先启动 SDK 服务：
 
@@ -32,7 +32,7 @@ python sensor/gui.py
 python sensor/record.py --output sensor_events.json --duration 10
 ```
 
-## Touch Glove
+## Imprint Glove
 
 先启动 SDK 服务：
 
