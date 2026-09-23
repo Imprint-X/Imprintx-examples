@@ -1,4 +1,4 @@
-"""Record Touch Glove video and raw IMU for a duration or from the board button."""
+"""Record Touch Glove video and raw IMU until Ctrl+C or the board button stops it."""
 from __future__ import annotations
 
 import json
@@ -18,20 +18,40 @@ from imprintx.messaging import (
     IMU_FIELDS,
     DeviceSyncState,
 )
-from client import Client, Control, StreamDiscontinuityError, argument_parser
+from client import Client, Control, StreamDiscontinuityError, argument_parser, launch
 
 VIDEO_FPS = 30
 IMU_NOMINAL_RATE_HZ = 200
 IMU_SENSOR_TICKS_PER_SECOND = 25_600
 
 
-class _DeviceStateError(RuntimeError):
-    pass
-
-
-def _recording_plan(output_path, crf):
+def encoder_command(output, width, height, pixel_format, frame_rate, crf,
+                    encoder="libx265"):
     if not isinstance(crf, int) or not 0 <= crf <= 51:
         raise ValueError("crf must be an integer in range 0..51")
+    if encoder == "hevc_nvenc":
+        codec_args = [
+            "-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull",
+            "-cq", str(crf),
+        ]
+    elif encoder == "libx265":
+        codec_args = [
+            "-c:v", "libx265", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-crf", str(crf),
+            "-x265-params", "pools=2:frame-threads=1:wpp=0:log-level=error",
+        ]
+    else:
+        raise ValueError(f"Unsupported video encoder: {encoder}")
+    return [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+        "-f", "rawvideo", "-pixel_format", pixel_format,
+        "-video_size", f"{width}x{height}", "-framerate", str(frame_rate),
+        "-i", "pipe:0", "-an", *codec_args,
+        "-pix_fmt", "yuv420p", "-bf", "0", "-tag:v", "hvc1", str(output),
+    ]
+
+
+def _recording_plan(output_path, crf, encoder="libx265"):
     output = Path(output_path)
     if output.suffix.lower() != ".mp4":
         raise ValueError("output_path must end in .mp4")
@@ -41,6 +61,9 @@ def _recording_plan(output_path, crf):
     video_partial = output.with_name(
         f".{output.stem}.{partial_id}.partial{output.suffix}"
     )
+    encoded_partial = output.with_name(
+        f".{output.stem}.{partial_id}.encoded{output.suffix}"
+    )
     timestamp_partial = timestamp_path.with_name(
         f".{timestamp_path.stem}.{partial_id}.partial{timestamp_path.suffix}"
     )
@@ -48,35 +71,73 @@ def _recording_plan(output_path, crf):
         f".{imu_path.stem}.{partial_id}.partial{imu_path.suffix}"
     )
     final_paths = output, timestamp_path, imu_path
-    partial_paths = video_partial, timestamp_partial, imu_partial
+    partial_paths = video_partial, timestamp_partial, imu_partial, encoded_partial
     if any(path.exists() for path in final_paths):
         raise FileExistsError("Video, timestamps, or IMU output already exists")
     width, height = IMAGE_WIDTH * 3, IMAGE_HEIGHT * 2
     pixels = np.full(height * width * 3 // 2, 128, dtype=np.uint8)
     canvas = pixels[:height * width].reshape(height, width)
     canvas.fill(0)
-    command = [
-        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
-        "-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", f"{width}x{height}",
-        "-framerate", str(VIDEO_FPS), "-i", "pipe:0", "-an", "-c:v", "libx265",
-        "-preset", "ultrafast", "-tune", "zerolatency", "-crf", str(crf),
-        "-x265-params", "pools=2:frame-threads=1:wpp=0:log-level=error",
-        "-pix_fmt", "yuv420p", "-bf", "0", "-tag:v", "hvc1", str(video_partial),
-    ]
+    command = encoder_command(
+        encoded_partial, width, height, "yuv420p", VIDEO_FPS, crf, encoder=encoder
+    )
     return final_paths, partial_paths, pixels, canvas, command
 
 
-def _write_json_item(file, index, value):
+def write_json_item(file, index, value):
     file.write("," if index else "")
     file.write("\n")
     json.dump(value, file, indent=2)
 
 
-def _record_events(events, plan, on_started=None):
+def retime_video(source, output, timestamps):
+    if len(timestamps) == 1:
+        expression = "N*33000"
+    else:
+        intervals = [right - left for left, right in zip(timestamps, timestamps[1:])]
+        if any(interval <= 0 for interval in intervals):
+            raise RuntimeError("Video hardware timestamps did not advance")
+        nominal = sorted(intervals)[len(intervals) // 2]
+        gaps = [
+            (index, interval - nominal)
+            for index, interval in enumerate(intervals, 1)
+            if interval > nominal * 3 // 2
+        ]
+        baseline = timestamps[-1] - timestamps[0] - sum(extra for _, extra in gaps)
+        expression = f"N*{baseline}/{len(intervals)}"
+        for index, extra in gaps:
+            offset = f"N-{index - 1}" if index > 1 else "N"
+            step = f"(sgn({offset})+abs(sgn({offset})))/2"
+            expression += f"+{extra}*{step}"
+    result = subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+        "-i", str(source), "-map", "0:v:0", "-an", "-c:v", "copy",
+        "-bsf:v", f"setts=ts={expression}", "-video_track_timescale", "1000000",
+        "-tag:v", "hvc1", str(output),
+    ])
+    if result.returncode != 0:
+        raise RuntimeError("FFmpeg timestamp remux failed; see stderr")
+
+
+def publish_files(pairs):
+    published_files = []
+    try:
+        for published, partial in pairs:
+            os.replace(partial, published)
+            published_files.append(published)
+    except BaseException:
+        for published in published_files:
+            if published.exists():
+                published.unlink()
+        raise
+
+
+def _record_events(events, plan, on_started=None, stop_on_interrupt=False):
     final_paths, partial_paths, pixels, canvas, command = plan
     output, timestamp_path, imu_path = final_paths
-    video_partial, timestamp_partial, imu_partial = partial_paths
+    video_partial, timestamp_partial, imu_partial, encoded_partial = partial_paths
     frame_count = 0
+    video_timestamps = []
     imu_report_count = 0
     imu_empty_report_count = 0
     imu_sample_count = 0
@@ -104,6 +165,7 @@ def _record_events(events, plan, on_started=None):
                             record = {"event_idx": event_idx,
                                       "frame_idx": frame_count,
                                       "master_timestamp_us": value.frames[0].timestamp_us}
+                            video_timestamps.append(value.frames[0].timestamp_us)
                             for frame in value:
                                 row, column = divmod(frame.channel, 3)
                                 canvas[row * IMAGE_HEIGHT:(row + 1) * IMAGE_HEIGHT,
@@ -113,7 +175,7 @@ def _record_events(events, plan, on_started=None):
                                 record[f"ch{frame.channel}_timestamp_us"] = frame.timestamp_us
                                 record[f"ch{frame.channel}_seq"] = frame.seq_id
                             encoder.stdin.write(memoryview(pixels))
-                            _write_json_item(timestamps, frame_count, record)
+                            write_json_item(timestamps, frame_count, record)
                             frame_count += 1
                             if frame_count == 1 and on_started is not None:
                                 on_started()
@@ -135,9 +197,12 @@ def _record_events(events, plan, on_started=None):
                                 record.update({
                                     name: getattr(sample, name) for name in IMU_FIELDS
                                 })
-                                _write_json_item(imu_file, imu_sample_count, record)
+                                write_json_item(imu_file, imu_sample_count, record)
                                 imu_sample_count += 1
                             imu_report_count += 1
+            except KeyboardInterrupt:
+                if not stop_on_interrupt:
+                    raise
             finally:
                 encoder.stdin.close()
             if frame_count == 0:
@@ -155,22 +220,13 @@ def _record_events(events, plan, on_started=None):
             imu_file.write('\n  "measured_sample_rate_hz": ')
             json.dump(imu_rate, imu_file)
             imu_file.write("\n}\n")
+        retime_video(encoded_partial, video_partial, video_timestamps)
         publish_pairs = (
             (imu_path, imu_partial),
             (timestamp_path, timestamp_partial),
             (output, video_partial),
         )
-        try:
-            for published, partial in publish_pairs:
-                os.link(partial, published)
-        except BaseException:
-            for published, partial in publish_pairs:
-                try:
-                    if published.samefile(partial):
-                        published.unlink()
-                except OSError:
-                    pass
-            raise
+        publish_files(publish_pairs)
     finally:
         for partial in partial_paths:
             partial.unlink(missing_ok=True)
@@ -198,17 +254,23 @@ def _enable_imu(client):
             raise RuntimeError("Touch Glove did not enable IMU reporting")
 
 
-def _timed_events(client, duration, started, stream_timeout=2.0):
-    last_image = started
+def _timed_events(client, duration, stream_timeout=2.0):
+    started = None
+    last_image = time.monotonic()
     try:
         while True:
             now = time.monotonic()
-            duration_remaining = duration - (now - started)
-            if duration_remaining <= 0:
-                return
+            if started is not None and duration is not None:
+                duration_remaining = duration - (now - started)
+                if duration_remaining <= 0:
+                    return
+            else:
+                duration_remaining = math.inf
             image_remaining = stream_timeout - (now - last_image)
             if image_remaining <= 0:
-                raise TimeoutError(f"No synchronized image batch for {stream_timeout:.3f}s")
+                raise TimeoutError(
+                    f"No synchronized image batch for {stream_timeout:.3f}s"
+                )
             try:
                 topic, value = client.receive_event(
                     min(duration_remaining, image_remaining, 0.1)
@@ -218,34 +280,38 @@ def _timed_events(client, duration, started, stream_timeout=2.0):
             except StreamDiscontinuityError as error:
                 topic, value = b"batch", error.batch
             if topic == b"batch":
-                last_image = time.monotonic()
+                now = time.monotonic()
+                if started is None:
+                    started = now
+                last_image = now
             yield topic, value
+    except KeyboardInterrupt:
+        return
     finally:
         client.unsubscribe_recording_data()
 
 
 def record_video(data_endpoint=DATA_ENDPOINT, control_endpoint=CONTROL_ENDPOINT,
-                 output_path="output_h265.mp4", duration=5.0, crf=18):
-    if not math.isfinite(duration) or duration <= 0:
+                 output_path="output_h265.mp4", duration=None, crf=18,
+                 encoder="libx265"):
+    if duration is not None and (not math.isfinite(duration) or duration <= 0):
         raise ValueError("duration must be finite and positive")
-    plan = _recording_plan(output_path, crf)
+    plan = _recording_plan(output_path, crf, encoder=encoder)
     with Client(data_endpoint, control_endpoint, subscribe_imu=True) as client:
         _enable_imu(client)
         client.control(Control.START)
-        started = time.monotonic()
         client.discard_pending_data()
-        return _record_events(_timed_events(client, duration, started), plan)
+        return _record_events(
+            _timed_events(client, duration), plan, stop_on_interrupt=True
+        )
 
 
 def _set_device_state(client, state):
-    try:
-        actual = DeviceSyncState(
-            client.control(Control.SET_DEVICE_SYNC_STATE, int(state))
-        )
-    except Exception as error:
-        raise _DeviceStateError(str(error)) from error
+    actual = DeviceSyncState(
+        client.control(Control.SET_DEVICE_SYNC_STATE, int(state))
+    )
     if actual != state:
-        raise _DeviceStateError(
+        raise RuntimeError(
             f"Touch Glove rejected device state 0x{state:02X}; reported 0x{actual:02X}"
         )
 
@@ -281,10 +347,11 @@ def _button_events(client, stream_timeout):
 
 
 def record_video_on_button(data_endpoint=DATA_ENDPOINT, control_endpoint=CONTROL_ENDPOINT,
-                           output_path="output_h265.mp4", crf=18, stream_timeout=2.0):
+                           output_path="output_h265.mp4", crf=18, stream_timeout=2.0,
+                           encoder="libx265"):
     if not math.isfinite(stream_timeout) or stream_timeout <= 0:
         raise ValueError("stream_timeout must be finite and positive")
-    plan = _recording_plan(output_path, crf)
+    plan = _recording_plan(output_path, crf, encoder=encoder)
     with Client(data_endpoint, control_endpoint,
                 subscribe_imu=True, subscribe_device_states=True) as client:
         _set_device_state(client, DeviceSyncState.CONNECTED)
@@ -311,13 +378,8 @@ def record_video_on_button(data_endpoint=DATA_ENDPOINT, control_endpoint=CONTROL
             result = _record_events(
                 _button_events(client, stream_timeout), plan, on_started=mark_recording
             )
-        except _DeviceStateError:
-            raise
-        except Exception:
-            try:
-                _set_device_state(client, DeviceSyncState.ERROR)
-            except Exception:
-                pass
+        except BaseException:
+            _set_device_state(client, DeviceSyncState.ERROR)
             raise
         state = DeviceSyncState(client.control(Control.GET_DEVICE_SYNC_STATE))
         if state != DeviceSyncState.RECORDING_END:
@@ -333,15 +395,20 @@ if __name__ == "__main__":
     mode.add_argument("--button", action="store_true",
                       help="wait for the board button to start and stop one recording")
     mode.add_argument("--duration", type=float,
-                      help="record immediately for this many seconds (default: 5)")
+                      help="record for this many seconds instead of waiting for Ctrl+C")
     parser.add_argument("--crf", type=int, default=18)
+    parser.add_argument(
+        "--encoder", choices=("libx265", "hevc_nvenc"), default="libx265",
+        help="video encoder backend (default: libx265; hevc_nvenc for NVIDIA GPU)",
+    )
     args = parser.parse_args()
-    if args.button:
-        result = record_video_on_button(
-            args.data_endpoint, args.control_endpoint, args.output, args.crf)
-    else:
-        duration = 5.0 if args.duration is None else args.duration
-        result = record_video(
-            args.data_endpoint, args.control_endpoint,
-            args.output, duration, args.crf)
+    with launch("glove", args.port, args.data_endpoint, args.control_endpoint) as endpoints:
+        if args.button:
+            result = record_video_on_button(
+                *endpoints, args.output, args.crf, encoder=args.encoder
+            )
+        else:
+            result = record_video(
+                *endpoints, args.output, args.duration, args.crf, encoder=args.encoder
+            )
     print(f"Recording saved to {result['video_path']}")

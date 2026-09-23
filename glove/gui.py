@@ -8,8 +8,10 @@ from typing import Optional
 
 import numpy as np
 from imprintx import IMAGE_HEIGHT, IMAGE_WIDTH
-from client import Client, Control, DATA_ENDPOINT, CONTROL_ENDPOINT, StreamDiscontinuityError
-from client import argument_parser
+from client import (
+    Client, Control, DATA_ENDPOINT, CONTROL_ENDPOINT, StreamDiscontinuityError,
+    argument_parser, launch,
+)
 
 
 def show_gui(
@@ -79,10 +81,14 @@ def show_gui(
                     cv2.imshow(window_name, canvas)
                     next_render = now + render_interval
 
-                if (cv2.waitKey(1) & 0xFF == ord("q")
-                        or cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1):
+                try:
+                    closed = cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1
+                except cv2.error:
+                    closed = True
+                if cv2.waitKey(1) & 0xFF == ord("q") or closed:
                     break
         finally:
+            glove.control(Control.STOP)
             cv2.destroyAllWindows()
             cv2.setNumThreads(cv_threads)
 
@@ -91,4 +97,5 @@ if __name__ == "__main__":
     parser = argument_parser(__doc__)
     parser.add_argument("--display-fps", type=float, default=60.0)
     args = parser.parse_args()
-    show_gui(args.data_endpoint, args.control_endpoint, display_fps=args.display_fps)
+    with launch("glove", args.port, args.data_endpoint, args.control_endpoint) as endpoints:
+        show_gui(*endpoints, display_fps=args.display_fps)

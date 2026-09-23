@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import struct
 import time
 import uuid
 from collections import deque
@@ -16,13 +17,15 @@ from imprintx import IMAGE_HEIGHT, IMAGE_WIDTH
 from imprintx.messaging import (
     CONTROL_ENDPOINT,
     DATA_ENDPOINT,
-    IMU_FIELDS,
+    IMU_SAMPLE_BYTES,
+    IMU_STRUCT_FORMAT,
     QUEUE_SIZE,
     Control,
     DeviceSyncState,
     send_json,
     socket,
 )
+from imprintx.service import launch as launch
 
 _MISSING = object()
 
@@ -35,6 +38,7 @@ class StreamDiscontinuityError(RuntimeError):
 
 def argument_parser(description):
     parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("port", nargs="?", help="serial port; auto-detect if omitted")
     parser.add_argument("--data-endpoint", default=DATA_ENDPOINT)
     parser.add_argument("--control-endpoint", default=CONTROL_ENDPOINT)
     return parser
@@ -78,15 +82,30 @@ class ImuSample:
     gyro_z: int
 
 
+IMU_DTYPE = np.dtype([
+    ("sensor_time", "<u4"),
+    ("accel_x", "<i2"),
+    ("accel_y", "<i2"),
+    ("accel_z", "<i2"),
+    ("gyro_x", "<i2"),
+    ("gyro_y", "<i2"),
+    ("gyro_z", "<i2"),
+])
+
+
 @dataclass(frozen=True)
 class ImuBatch:
     samples: tuple
+    raw_bytes: bytes = b""
 
     def __len__(self):
         return len(self.samples)
 
     def __iter__(self):
         return iter(self.samples)
+
+    def to_numpy(self) -> np.recarray:
+        return np.frombuffer(self.raw_bytes, dtype=IMU_DTYPE).view(np.recarray)
 
 
 class Client:
@@ -146,27 +165,28 @@ class Client:
         if len(parts) < 2:
             raise ValueError("Incomplete SDK multipart message")
         topic = bytes(parts[0])
+        if topic == b"imu":
+            if len(parts) != 2:
+                raise ValueError("Invalid IMU report envelope")
+            payload = bytes(parts[1])
+            if payload.startswith(b"{"):
+                value = json.loads(payload)
+                if (not isinstance(value, dict)
+                        or set(value) != {"samples"}
+                        or not isinstance(value["samples"], list)):
+                    raise ValueError("Invalid IMU report envelope")
+                samples = tuple(ImuSample(**sample) for sample in value["samples"])
+            else:
+                if len(payload) % IMU_SAMPLE_BYTES != 0:
+                    raise ValueError("Invalid binary IMU report payload length")
+                samples = tuple(
+                    ImuSample(*fields)
+                    for fields in struct.iter_unpack(IMU_STRUCT_FORMAT, payload)
+                )
+            return topic, ImuBatch(samples, raw_bytes=payload)
         value = json.loads(bytes(parts[1]))
         if topic == b"error":
             raise RuntimeError(value["error"])
-        if topic == b"imu":
-            if (len(parts) != 2 or not isinstance(value, dict)
-                    or set(value) != {"samples"}
-                    or not isinstance(value["samples"], list)):
-                raise ValueError("Invalid IMU report envelope")
-            if any(not isinstance(sample, dict)
-                   or set(sample) != set(IMU_FIELDS)
-                   or any(type(axis) is not int for axis in sample.values())
-                   for sample in value["samples"]):
-                raise ValueError("Invalid raw IMU sample")
-            samples = tuple(ImuSample(**sample) for sample in value["samples"])
-            for sample in samples:
-                if (not 0 <= sample.sensor_time <= 0xFFFFFFFF
-                        or any(not -32768 <= axis <= 32767 for axis in (
-                            sample.accel_x, sample.accel_y, sample.accel_z,
-                            sample.gyro_x, sample.gyro_y, sample.gyro_z))):
-                    raise ValueError("Invalid raw IMU sample")
-            return topic, ImuBatch(samples)
         if topic == b"device_state":
             if (len(parts) != 2 or not isinstance(value, dict) or set(value) != {"state"}
                     or type(value["state"]) is not int):

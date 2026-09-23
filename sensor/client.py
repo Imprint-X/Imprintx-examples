@@ -1,26 +1,29 @@
 """Shared stream subscriber and control client for ImprintX Sensor examples."""
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import time
 import uuid
 from dataclasses import dataclass
+import numpy as np
 
 import zmq
 
-from imprintx import SENSOR_HEIGHT, SENSOR_WIDTH
+from imprintx.sensor import EVENT_DTYPE
 from imprintx.messaging import (
     CONTROL_ENDPOINT, DATA_ENDPOINT, Control, send_json, socket,
 )
+from imprintx.service import launch as launch
 
 
-@dataclass(frozen=True)
-class Event:
-    x: int
-    y: int
-    polarity: bool
-    timestamp_us: int
+def argument_parser(description):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("port", nargs="?", help="serial port; auto-detect if omitted")
+    parser.add_argument("--data-endpoint", default=DATA_ENDPOINT)
+    parser.add_argument("--control-endpoint", default=CONTROL_ENDPOINT)
+    return parser
 
 
 @dataclass(frozen=True)
@@ -28,7 +31,7 @@ class EventBatch:
     session: str
     batch_id: int
     timestamp_us: int
-    events: tuple
+    events: np.recarray
 
     def __len__(self):
         return len(self.events)
@@ -75,38 +78,33 @@ class Client:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not self.data.poll(math.ceil(remaining * 1000)):
             raise TimeoutError("SDK data/control response timed out")
-        parts = self.data.recv_multipart()
-        if len(parts) != 2:
-            raise ValueError("Invalid Sensor message")
-        topic, payload = parts
-        value = json.loads(payload)
-        if topic == b"error":
-            raise RuntimeError(value["error"])
-        if topic != b"events":
+        parts = self.data.recv_multipart(copy=False)
+        if len(parts) == 2:
+            topic, payload = bytes(parts[0]), bytes(parts[1])
+            value = json.loads(payload)
+            if topic == b"error":
+                raise RuntimeError(value["error"])
             return topic, value
-        if not isinstance(value, dict) or set(value) != {
-                "session", "batch_id", "timestamp_us", "events"}:
-            raise ValueError("Invalid Sensor event batch")
-        try:
-            events = tuple(Event(*event) for event in value.pop("events"))
-        except (TypeError, ValueError):
-            raise ValueError("Invalid Sensor event") from None
-        if (not events or any(type(event.x) is not int
-                              or type(event.y) is not int
-                              or type(event.polarity) is not bool
-                              or type(event.timestamp_us) is not int
-                              or not 0 <= event.x < SENSOR_WIDTH
-                              or not 0 <= event.y < SENSOR_HEIGHT
-                              for event in events)
-                or any(current.timestamp_us < previous.timestamp_us
-                       for previous, current in zip(events, events[1:]))
-                or value["timestamp_us"] != events[0].timestamp_us // 1000 * 1000):
-            raise RuntimeError("[TS_ERROR_DATA:-8] subscribe: Invalid Sensor event batch")
-        batch = EventBatch(**value, events=events)
+        if len(parts) != 3:
+            raise ValueError("Invalid Sensor message")
+        topic = bytes(parts[0])
+        if topic == b"error":
+            raise RuntimeError(json.loads(bytes(parts[1]))["error"])
+        if topic != b"events":
+            return topic, json.loads(bytes(parts[1]))
+        metadata = json.loads(bytes(parts[1]))
+        events = np.frombuffer(parts[2], dtype=EVENT_DTYPE).view(np.recarray)
+        batch = EventBatch(
+            session=metadata["session"],
+            batch_id=metadata["batch_id"],
+            timestamp_us=metadata["timestamp_us"],
+            events=events,
+        )
         if self.previous is not None and (
                 batch.session != self.previous.session
                 or batch.batch_id != self.previous.batch_id + 1
-                or batch.events[0].timestamp_us < self.previous.events[-1].timestamp_us):
+                or (len(batch) > 0 and len(self.previous) > 0
+                    and batch.events[0].timestamp_us < self.previous.events[-1].timestamp_us)):
             raise RuntimeError("[TS_ERROR_DATA:-8] subscribe: Stream changed or lost data")
         self.previous = batch
         return topic, batch

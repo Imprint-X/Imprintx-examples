@@ -1,6 +1,5 @@
 """Record ImprintX Sensor event batches to JSON for a fixed duration."""
 
-import argparse
 import json
 import math
 import os
@@ -8,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from client import Client
+from client import Client, argument_parser, launch
 from imprintx.messaging import CONTROL_ENDPOINT, DATA_ENDPOINT, Control
 
 
@@ -29,39 +28,43 @@ def record(
     batch_count = 0
     event_count = 0
     try:
-        with partial.open("x", encoding="utf-8") as file:
-            with Client(data_endpoint, control_endpoint) as sensor:
-                file.write("[")
-                sensor.control(Control.START)
-                started = time.monotonic()
-                try:
-                    while True:
-                        remaining = duration - (time.monotonic() - started)
-                        if remaining <= 0:
-                            break
-                        try:
-                            batch = sensor.receive(min(2.0, remaining))
-                        except TimeoutError:
-                            if time.monotonic() - started >= duration:
-                                break
-                            raise
-                        record = {
-                            "session": batch.session,
-                            "batch_id": batch.batch_id,
-                            "timestamp_us": batch.timestamp_us,
-                            "events": [
-                                [event.x, event.y, event.polarity, event.timestamp_us]
-                                for event in batch
-                            ],
-                        }
-                        file.write(",\n" if batch_count else "\n")
-                        json.dump(record, file, separators=(",", ":"))
-                        batch_count += 1
-                        event_count += len(batch)
-                finally:
-                    sensor.control(Control.STOP)
-                file.write("\n]\n")
-        os.link(partial, output)
+        with partial.open("x", encoding="utf-8") as file, \
+                Client(data_endpoint, control_endpoint) as sensor:
+            file.write("[")
+            sensor.control(Control.START)
+            started = None
+            try:
+                while True:
+                    remaining = (
+                        duration - (time.monotonic() - started)
+                        if started is not None
+                        else duration
+                    )
+                    if remaining <= 0:
+                        break
+                    batch = sensor.receive(min(2.0, remaining))
+                    if started is None:
+                        started = time.monotonic()
+                    record = {
+                        "session": batch.session,
+                        "batch_id": batch.batch_id,
+                        "timestamp_us": batch.timestamp_us,
+                        "events": (
+                            batch.events[['x', 'y', 'polarity', 'timestamp_us']].tolist()
+                            if len(batch) else []
+                        ),
+                    }
+                    file.write(",\n" if batch_count else "\n")
+                    json.dump(record, file, separators=(",", ":"))
+                    batch_count += 1
+                    event_count += len(batch)
+            except TimeoutError:
+                if started is None or time.monotonic() - started < duration:
+                    raise
+            finally:
+                sensor.control(Control.STOP)
+            file.write("\n]\n")
+        os.replace(partial, output)
     finally:
         partial.unlink(missing_ok=True)
     return {
@@ -72,11 +75,10 @@ def record(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-endpoint", default=DATA_ENDPOINT)
-    parser.add_argument("--control-endpoint", default=CONTROL_ENDPOINT)
+    parser = argument_parser(__doc__)
     parser.add_argument("--output", default="sensor_events.json")
     parser.add_argument("--duration", type=float, default=5.0)
     args = parser.parse_args()
-    result = record(args.data_endpoint, args.control_endpoint, args.output, args.duration)
+    with launch("sensor", args.port, args.data_endpoint, args.control_endpoint) as endpoints:
+        result = record(*endpoints, args.output, args.duration)
     print(f"Recording saved to {result['output_path']}")

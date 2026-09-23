@@ -8,8 +8,9 @@ from typing import Dict
 
 import numpy as np
 from imprintx import IMAGE_HEIGHT, IMAGE_WIDTH
-from client import Client, Control, DATA_ENDPOINT, CONTROL_ENDPOINT
-from client import argument_parser
+from client import (
+    Client, Control, DATA_ENDPOINT, CONTROL_ENDPOINT, argument_parser, launch,
+)
 
 def save_image(
     data_endpoint: str = DATA_ENDPOINT,
@@ -24,14 +25,14 @@ def save_image(
 
     import cv2
 
-    try:
-        os.makedirs(output_dir, exist_ok=True)
-    except OSError as error:
-        raise OSError(f"failed to create {output_dir}: {error}")
+    os.makedirs(output_dir, exist_ok=True)
     timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     with Client(data_endpoint, control_endpoint) as glove:
         glove.control(Control.START)
-        frames = list(glove.receive(timeout_sec))
+        try:
+            frames = list(glove.receive(timeout_sec))
+        finally:
+            glove.control(Control.STOP)
         images = {int(frame.channel): frame.image for frame in frames}
 
         saved_paths: Dict[str, str] = {}
@@ -61,5 +62,6 @@ if __name__ == "__main__":
     parser = argument_parser(__doc__)
     parser.add_argument("--output-dir", default=".")
     args = parser.parse_args()
-    save_image(args.data_endpoint, args.control_endpoint, output_dir=args.output_dir)
+    with launch("glove", args.port, args.data_endpoint, args.control_endpoint) as endpoints:
+        save_image(*endpoints, output_dir=args.output_dir)
     print(f"Images saved to {os.path.abspath(args.output_dir)}")
