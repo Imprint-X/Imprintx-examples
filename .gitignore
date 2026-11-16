@@ -1,6 +1,0 @@
-__pycache__/
-*.py[cod]
-*.mp4
-*_timestamps.json
-*_imu.json
-snapshots/

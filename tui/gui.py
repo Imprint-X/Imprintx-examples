@@ -1,4 +1,4 @@
-"""Display live Touch Glove images and FPS; press q to close."""
+"""Display live TUI images and FPS; press q to close."""
 from __future__ import annotations
 
 import math
@@ -9,7 +9,7 @@ from typing import Optional
 import numpy as np
 from imprintx import IMAGE_HEIGHT, IMAGE_WIDTH
 from client import (
-    Client, Control, DATA_ENDPOINT, CONTROL_ENDPOINT, StreamDiscontinuityError,
+    Client, Control, DATA_ENDPOINT, CONTROL_ENDPOINT,
     argument_parser, launch,
 )
 
@@ -17,7 +17,7 @@ from client import (
 def show_gui(
     data_endpoint: str = DATA_ENDPOINT,
     control_endpoint: str = CONTROL_ENDPOINT,
-    window_name: str = "Touch Glove Grid Display",
+    window_name: str = "TUI Grid Display",
     display_fps: float = 60.0,
     stream_timeout: float = 2.0,
 ) -> None:
@@ -29,8 +29,8 @@ def show_gui(
     os.environ["QT_LOGGING_RULES"] = "*.warning=false"
     import cv2
 
-    with Client(data_endpoint, control_endpoint) as glove:
-        glove.control(Control.START)
+    with Client(data_endpoint, control_endpoint) as tui:
+        tui.control(Control.START)
 
         canvas = np.zeros((IMAGE_HEIGHT * 2, IMAGE_WIDTH * 3), dtype=np.uint8)
         render_interval = 1.0 / display_fps
@@ -44,12 +44,7 @@ def show_gui(
         try:
             cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
             while True:
-                try:
-                    batch = glove.receive(stream_timeout)
-                except StreamDiscontinuityError:
-                    last_batch_id = None
-                    last_timestamp_us = None
-                    continue
+                batch = tui.receive(stream_timeout)
                 if last_timestamp_us is not None:
                     data_fps = (batch.batch_id - last_batch_id) * 1_000_000.0 / (
                         batch.timestamp_us - last_timestamp_us)
@@ -88,7 +83,6 @@ def show_gui(
                 if cv2.waitKey(1) & 0xFF == ord("q") or closed:
                     break
         finally:
-            glove.control(Control.STOP)
             cv2.destroyAllWindows()
             cv2.setNumThreads(cv_threads)
 
@@ -97,5 +91,5 @@ if __name__ == "__main__":
     parser = argument_parser(__doc__)
     parser.add_argument("--display-fps", type=float, default=60.0)
     args = parser.parse_args()
-    with launch("glove", args.port, args.data_endpoint, args.control_endpoint) as endpoints:
+    with launch("tui", args.port, args.data_endpoint, args.control_endpoint) as endpoints:
         show_gui(*endpoints, display_fps=args.display_fps)
