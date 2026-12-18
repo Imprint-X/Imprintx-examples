@@ -1,0 +1,5 @@
+imprintx-ext==0.2.0
+numpy>=1.24
+Pillow>=10
+PyQt5>=5.15.9,<6
+pyqtgraph>=0.13.7,<1
